@@ -26,7 +26,7 @@ SKILL.md(recurring-calendar-builder)의 이미지 워크플로를 로컬에서 �
   .env 탐색 순서: --env 경로 → DAYLOG_ENV_FILE → 같은 폴더 → ../blog-manager/.env → ~/.env
   선택: UNSPLASH_ACCESS_KEY, PEXELS_API_KEY, PIXABAY_API_KEY (참고 이미지 탐색),
         GEMINI_IMAGE_MODEL (기본 gemini-2.5-flash-image),
-        DAYLOG_WP_SITE_URL / DAYLOG_WP_USERNAME / DAYLOG_WP_APP_PASSWORD (--upload),
+        WP_DAYLOG_USER / WP_DAYLOG_APP_PASSWORD (--upload, 기존 DAYLOG_WP_USERNAME / DAYLOG_WP_APP_PASSWORD 도 인식),
         TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID (완료 알림)
 """
 
@@ -79,13 +79,13 @@ from PIL import Image, ImageChops
 # ==========================================
 # 1. 설정
 # ==========================================
-GEMINI_API_KEY   = os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
+GEMINI_API_KEY   = os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "") or os.environ.get("GEMINI_KEY", "")
 UNSPLASH_KEY     = os.environ.get("UNSPLASH_ACCESS_KEY", "")
 PEXELS_KEY       = os.environ.get("PEXELS_API_KEY", "")
 PIXABAY_KEY      = os.environ.get("PIXABAY_API_KEY", "")
-WP_SITE_URL      = os.environ.get("DAYLOG_WP_SITE_URL", "https://daylog.bestwellth.org").rstrip("/")
-WP_USERNAME      = os.environ.get("DAYLOG_WP_USERNAME", "")
-WP_APP_PASSWORD  = os.environ.get("DAYLOG_WP_APP_PASSWORD", "")
+WP_SITE_URL      = (os.environ.get("DAYLOG_WP_SITE_URL", "") or os.environ.get("WP_DAYLOG_SITE_URL", "") or os.environ.get("WP_DAYLOG_URL", "") or "https://daylog.bestwellth.org").rstrip("/")
+WP_USERNAME      = os.environ.get("WP_DAYLOG_USER", "") or os.environ.get("DAYLOG_WP_USERNAME", "")
+WP_APP_PASSWORD  = os.environ.get("WP_DAYLOG_APP_PASSWORD", "") or os.environ.get("DAYLOG_WP_APP_PASSWORD", "")
 TELEGRAM_TOKEN   = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
@@ -365,7 +365,7 @@ def finalize(img: Image.Image, width: int, height: int, whiten: bool) -> Image.I
 # ==========================================
 def wp_upload_image(path: str, alt: str, title: str = "") -> Optional[Dict]:
     if not (WP_USERNAME and WP_APP_PASSWORD):
-        log.error("DAYLOG_WP_USERNAME / DAYLOG_WP_APP_PASSWORD 가 없어 업로드할 수 없습니다.")
+        log.error("WP_DAYLOG_USER / WP_DAYLOG_APP_PASSWORD 가 없어 업로드할 수 없습니다.")
         return None
     filename = os.path.basename(path)
     with open(path, "rb") as f:
@@ -438,6 +438,7 @@ def run(args) -> int:
     refs_dir = os.path.join(out_dir, "refs")
     log.info("작업: %s (%d장) → %s", job["slug"], len(plan), out_dir)
     log.info(".env 로드: %s", ", ".join(LOADED_ENV_FILES) or "없음 (환경변수만 사용)")
+    log.info("키 확인: Gemini=%s, 워드프레스 계정=%s", "있음" if GEMINI_API_KEY else "없음", "있음" if (WP_USERNAME and WP_APP_PASSWORD) else "없음")
 
     if args.dry_run:
         for item in plan:
