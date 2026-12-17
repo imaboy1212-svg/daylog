@@ -352,6 +352,148 @@ def generate_image(prompt: str, ratio: str, refs: List[Image.Image], retries: in
 
 
 # ==========================================
+# 5.5 제목·부제 글자 합성 (AI는 한글을 자주 깨뜨리므로 글자는 프로그램이 직접 얹는다)
+# ==========================================
+FONT_CANDIDATES_BOLD = [
+    os.environ.get("DAYLOG_FONT", ""),
+    r"C:\Windows\Fonts\malgunbd.ttf",                       # Windows 맑은 고딕 굵게
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",               # macOS
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",      # Linux
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+]
+FONT_CANDIDATES_REGULAR = [
+    os.environ.get("DAYLOG_FONT_REGULAR", ""),
+    r"C:\Windows\Fonts\malgun.ttf",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+]
+
+
+def find_font(candidates: List[str], explicit: str = "") -> str:
+    for path in ([explicit] if explicit else []) + candidates:
+        if path and os.path.isfile(path):
+            return path
+    return ""
+
+
+def parse_hero_text(prompt: str) -> Optional[Dict]:
+    """대표 이미지 프롬프트에서 대제목·부제·강조 단어·색상을 읽는다. 찾지 못하면 None."""
+    t = re.search(r'대제목 "([^"]+)"', prompt)
+    st = re.search(r'부제 "([^"]+)"', prompt)
+    if not (t and st):
+        return None
+    def hex_after(keyword: str, default: str) -> str:
+        m = re.search(keyword + r'[^#]{0,160}?(#[0-9A-Fa-f]{6})', prompt)
+        return m.group(1) if m else default
+    acc = re.search(r'핵심 단어 "([^"]+)"', prompt)
+    return {
+        "title": t.group(1), "sub": st.group(1),
+        "accent_word": acc.group(1) if acc else "",
+        "title_color": hex_after("대제목", "#FFF4E0"),
+        "accent_color": hex_after("핵심 단어", "#FFD66B"),
+        "overlay_color": (lambda m: m.group(1) if m else "#5A3A2E")(
+            re.search(r'(#[0-9A-Fa-f]{6})[^#]{0,30}반투명 오버레이', prompt)),
+    }
+
+
+def _rgb(hexstr: str) -> Tuple[int, int, int]:
+    h = hexstr.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def _wrap_title(draw, title: str, font, max_w: int) -> List[str]:
+    """제목이 한 줄에 안 들어가면 공백 기준으로 두 줄로 나눈다."""
+    if draw.textlength(title, font=font) <= max_w or " " not in title:
+        return [title]
+    words = title.split(" ")
+    best, best_gap = [title], 10 ** 9
+    for i in range(1, len(words)):
+        a, b = " ".join(words[:i]), " ".join(words[i:])
+        gap = abs(draw.textlength(a, font=font) - draw.textlength(b, font=font))
+        if gap < best_gap:
+            best, best_gap = [a, b], gap
+    return best
+
+
+def draw_title_block(img: Image.Image, info: Dict, bold_path: str, regular_path: str) -> Image.Image:
+    """화면 정중앙(가로·세로)에 대제목(크게)+부제(알약, 절반 크기)를 가운데 정렬로 합성한다."""
+    from PIL import ImageDraw, ImageFont
+
+    w, h = img.size
+    base = img.convert("RGBA")
+    layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+
+    title_font_size = int(w * (0.072 if w / h > 1.4 else 0.085))   # 가로형은 한 줄에 들어가게 작게
+    max_w = int(w * 0.78)
+    while True:
+        tfont = ImageFont.truetype(bold_path, title_font_size)
+        lines = _wrap_title(d, info["title"], tfont, max_w)
+        widest = max(d.textlength(ln, font=tfont) for ln in lines)
+        if widest <= max_w or title_font_size <= 24:
+            break
+        title_font_size -= 4
+    sfont = ImageFont.truetype(regular_path or bold_path, max(18, int(title_font_size * 0.5)))
+
+    line_h = int(title_font_size * 1.25)
+    title_h = line_h * len(lines)
+    pad_x, pad_y = int(sfont.size * 0.9), int(sfont.size * 0.45)
+    sub_w = int(d.textlength(info["sub"], font=sfont)) + pad_x * 2
+    sub_h = int(sfont.size * 1.25) + pad_y * 2
+    gap = int(title_font_size * 0.35)
+    block_h = title_h + gap + sub_h
+    top = (h - block_h) // 2
+
+    # 글자 뒤 반투명 둥근 패널 (가독성)
+    panel_w = int(max(widest, sub_w) + title_font_size * 1.6)
+    panel_h = int(block_h + title_font_size * 0.9)
+    px0, py0 = (w - panel_w) // 2, (h - panel_h) // 2
+    ov = _rgb(info["overlay_color"])
+    d.rounded_rectangle((px0, py0, px0 + panel_w, py0 + panel_h), radius=int(title_font_size * 0.5),
+                        fill=(ov[0], ov[1], ov[2], 150))
+
+    # 대제목: 줄마다 가운데 정렬, 강조 단어만 포인트색
+    tcol, acol = _rgb(info["title_color"]), _rgb(info["accent_color"])
+    shadow = (0, 0, 0, 90)
+    y = top
+    for ln in lines:
+        lw = d.textlength(ln, font=tfont)
+        x = (w - lw) / 2
+        accent = info["accent_word"]
+        idx = ln.find(accent) if accent else -1
+        segs = [(ln, False)] if idx < 0 else [(ln[:idx], False), (accent, True), (ln[idx + len(accent):], False)]
+        for text, is_acc in segs:
+            if not text:
+                continue
+            d.text((x + 2, y + 3), text, font=tfont, fill=shadow)
+            d.text((x, y), text, font=tfont, fill=(*(acol if is_acc else tcol), 255))
+            x += d.textlength(text, font=tfont)
+        y += line_h
+
+    # 부제: 크림색 둥근 알약 안에 짙은 글자
+    sx0 = (w - sub_w) // 2
+    sy0 = top + title_h + gap
+    d.rounded_rectangle((sx0, sy0, sx0 + sub_w, sy0 + sub_h), radius=sub_h // 2, fill=(*tcol, 245))
+    d.text((sx0 + pad_x, sy0 + pad_y - int(sfont.size * 0.05)), info["sub"], font=sfont, fill=(*ov, 255))
+
+    return Image.alpha_composite(base, layer).convert("RGB")
+
+
+NO_TEXT_NOTE = (
+    "\n\n[이번 요청의 추가 지시 — 위 문장과 충돌하면 이 지시가 우선합니다] "
+    "이미지 안에는 어떤 글자·숫자·문장도 넣지 마세요. 제목과 부제는 나중에 별도로 얹을 것이므로, "
+    "화면 정중앙에 가로로 넓은 직사각형 영역(제목 한두 줄과 부제 한 줄이 들어갈 크기)을 "
+    "글자 없이 비교적 단순하고 차분한 배경으로 비워 두세요. 사진 속 간판·가격표·상표·포장에도 "
+    "읽을 수 있는 글자를 넣지 마세요."
+)
+
+
+# ==========================================
 # 6. 후처리
 # ==========================================
 def crop_to_ratio(img: Image.Image, width: int, height: int) -> Image.Image:
@@ -490,17 +632,34 @@ def run(args) -> int:
         queries = job["ref_queries"] or translate_queries(job["keywords"])
         refs = [img for _, img in collect_reference_images(queries, refs_dir, want=args.refs)]
 
+    bold_font = find_font(FONT_CANDIDATES_BOLD, args.font or "")
+    regular_font = find_font(FONT_CANDIDATES_REGULAR, args.font_regular or "") or bold_font
+    log.info("글꼴: %s", bold_font or "없음")
     manifest: Dict = {"slug": job["slug"], "focus_kw": job["focus_kw"], "images": []}
     failed = 0
     for item in plan:
         name, ratio, w, h = item["spec"]
         log.info("생성 중: %s (%s)", item["label"], name)
-        raw = generate_image(item["prompt"], ratio, refs if item["kind"] == "hero" else [])
+        text_info = None
+        gen_prompt = item["prompt"]
+        if item["kind"] == "hero" and not args.ai_text:
+            text_info = parse_hero_text(item["prompt"])
+            if text_info and not bold_font:
+                log.error("한글 글꼴을 찾지 못해 글자 합성을 건너뜁니다. --font 로 .ttf 경로를 지정하세요. (AI가 그린 글자는 깨질 수 있음)")
+                text_info = None
+            if text_info:
+                gen_prompt = item["prompt"] + NO_TEXT_NOTE
+        raw = generate_image(gen_prompt, ratio, refs if item["kind"] == "hero" else [])
         if raw is None:
             failed += 1
             log.error("생성 실패: %s", item["label"])
             continue
-        final = finalize(raw, w, h, whiten=not args.no_whiten)
+        final = crop_to_ratio(raw, w, h)
+        if text_info:
+            final = draw_title_block(final, text_info, bold_font, regular_font)
+            log.info("제목 합성: '%s' / '%s'", text_info["title"], text_info["sub"])
+        if not args.no_whiten:
+            final = brighten_corner(final)
         path = os.path.join(out_dir, name)
         final.save(path, "PNG", optimize=True)
         entry = {"label": item["label"], "file": name, "size": [w, h]}
@@ -531,6 +690,9 @@ def main() -> None:
                     help="hero=대표 2종, wp=워드프레스 16:9 대표만, naver=네이버 1:1 대표만, infographic=소주제 인포그래픽")
     ap.add_argument("--refs", type=int, default=3, help="대표 이미지에 넘길 참고 이미지 수 (기본 3)")
     ap.add_argument("--no-refs", action="store_true", help="참고 이미지 없이 프롬프트만으로 생성")
+    ap.add_argument("--ai-text", action="store_true", help="제목·부제를 AI가 직접 그리게 함 (한글이 깨질 수 있음). 기본은 프로그램이 글자를 합성")
+    ap.add_argument("--font", help="제목용 굵은 한글 글꼴 .ttf 경로 (기본: 맑은 고딕 굵게 등 자동 탐색)")
+    ap.add_argument("--font-regular", help="부제용 글꼴 .ttf 경로")
     ap.add_argument("--no-whiten", action="store_true", help="오른쪽 아래 밝게 처리 생략")
     ap.add_argument("--upload", action="store_true", help="워드프레스 미디어에 업로드 (alt에 포커스 키워드)")
     ap.add_argument("--post-id", type=int, help="--upload 시 이 글의 대표 이미지(featured)로 16:9 대표를 지정")
