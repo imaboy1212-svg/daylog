@@ -14,7 +14,7 @@ SKILL.md(recurring-calendar-builder)의 이미지 워크플로를 로컬에서 �
 사용 예
   python daylog_image_studio.py --data daiso-data.json --slug daiso-new-arrivals-buying-guide-2026-12 --dry-run
   python daylog_image_studio.py --data daiso-data.json --slug daiso-new-arrivals-buying-guide-2026-12
-  python daylog_image_studio.py --spec spec.json --only hero --upload --post-id 240
+  python daylog_image_studio.py --spec spec.json --only wp --upload --post-id 240
 
 입력 형식
   --data : 아티팩트 데이터 JSON ({"seo": {"focusKw","imgNaver","imgWp","subtopicImages"[,"refQueries"]}})
@@ -22,7 +22,8 @@ SKILL.md(recurring-calendar-builder)의 이미지 워크플로를 로컬에서 �
            {"slug": "...", "focus_kw": "...", "ref_queries": ["fluffy fur bag shelf", "..."],
             "prompts": {"naver_1_1": "...", "wp_16_9": "...", "subtopics": ["...", "..."]}}
 
-필요한 환경변수(.env 가능): GEMINI_API_KEY (필수, --dry-run 제외)
+필요한 환경변수(.env 가능): GEMINI_API_KEY 또는 GOOGLE_API_KEY (필수, --dry-run 제외)
+  .env 탐색 순서: --env 경로 → DAYLOG_ENV_FILE → 같은 폴더 → ../blog-manager/.env → ~/.env
   선택: UNSPLASH_ACCESS_KEY, PEXELS_API_KEY, PIXABAY_API_KEY (참고 이미지 탐색),
         GEMINI_IMAGE_MODEL (기본 gemini-2.5-flash-image),
         DAYLOG_WP_SITE_URL / DAYLOG_WP_USERNAME / DAYLOG_WP_APP_PASSWORD (--upload),
@@ -40,19 +41,37 @@ import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
-# .env 로드: 이 파일과 같은 폴더 → 홈 디렉토리 순 (daylog_auto_publisher.py와 동일한 방식)
-for _env_path in [
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"),
+def _early_env_arg() -> str:
+    """argparse 전에 --env 경로만 먼저 읽는다 (환경변수 로드가 설정값보다 먼저 필요하므로)."""
+    for i, a in enumerate(sys.argv):
+        if a == "--env" and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+        if a.startswith("--env="):
+            return a.split("=", 1)[1]
+    return ""
+
+
+# .env 로드 우선순위 (앞에서 찾은 값이 우선, 없는 키만 다음 파일에서 채움):
+#   1) --env 경로  2) DAYLOG_ENV_FILE  3) 이 파일과 같은 폴더의 .env
+#   4) ../blog-manager/.env (예: C:\Users\imabo\OneDrive\Desktop\blog\blog-manager\.env)  5) ~/.env
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_ENV_CANDIDATES = [
+    _early_env_arg(),
+    os.environ.get("DAYLOG_ENV_FILE", ""),
+    os.path.join(_HERE, ".env"),
+    os.path.join(os.path.dirname(_HERE), "blog-manager", ".env"),
     os.path.expanduser("~/.env"),
-]:
-    if os.path.exists(_env_path):
-        with open(_env_path, encoding="utf-8") as _f:
+]
+LOADED_ENV_FILES: list = []
+for _env_path in _ENV_CANDIDATES:
+    if _env_path and os.path.isfile(_env_path):
+        with open(_env_path, encoding="utf-8-sig") as _f:
             for _line in _f:
                 _line = _line.strip()
                 if _line and not _line.startswith("#") and "=" in _line:
                     _k, _v = _line.split("=", 1)
-                    os.environ.setdefault(_k.strip(), _v.strip())
-        break
+                    os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
+        LOADED_ENV_FILES.append(_env_path)
 
 import requests
 from PIL import Image, ImageChops
@@ -60,7 +79,7 @@ from PIL import Image, ImageChops
 # ==========================================
 # 1. 설정
 # ==========================================
-GEMINI_API_KEY   = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_API_KEY   = os.environ.get("GEMINI_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", "")
 UNSPLASH_KEY     = os.environ.get("UNSPLASH_ACCESS_KEY", "")
 PEXELS_KEY       = os.environ.get("PEXELS_API_KEY", "")
 PIXABAY_KEY      = os.environ.get("PIXABAY_API_KEY", "")
@@ -395,9 +414,10 @@ def send_telegram(msg: str) -> None:
 def build_plan(job: Dict, only: str) -> List[Dict]:
     """만들 이미지 목록. kind: hero(참고 이미지 사용) / info(프롬프트만)."""
     plan: List[Dict] = []
-    if only in ("hero", "all"):
+    if only in ("hero", "naver", "all"):
         if job["naver_1_1"]:
             plan.append({"kind": "hero", "spec": SIZE_HERO_NAVER, "prompt": job["naver_1_1"], "label": "대표(네이버 1:1)"})
+    if only in ("hero", "wp", "all"):
         if job["wp_16_9"]:
             plan.append({"kind": "hero", "spec": SIZE_HERO_WP, "prompt": job["wp_16_9"], "label": "대표(워드프레스 16:9)"})
     if only in ("infographic", "all"):
@@ -417,6 +437,7 @@ def run(args) -> int:
     out_dir = os.path.join(args.out_dir or OUT_ROOT, job["slug"])
     refs_dir = os.path.join(out_dir, "refs")
     log.info("작업: %s (%d장) → %s", job["slug"], len(plan), out_dir)
+    log.info(".env 로드: %s", ", ".join(LOADED_ENV_FILES) or "없음 (환경변수만 사용)")
 
     if args.dry_run:
         for item in plan:
@@ -475,12 +496,14 @@ def main() -> None:
     ap.add_argument("--data", help="아티팩트 데이터 JSON (seo.imgNaver / imgWp / subtopicImages)")
     ap.add_argument("--spec", help="간단 명세 JSON (slug, focus_kw, ref_queries, prompts)")
     ap.add_argument("--slug", help="산출물 폴더명(슬러그). 입력 JSON의 slug를 덮어쓴다")
-    ap.add_argument("--only", choices=["all", "hero", "infographic"], default="all")
+    ap.add_argument("--only", choices=["all", "hero", "wp", "naver", "infographic"], default="all",
+                    help="hero=대표 2종, wp=워드프레스 16:9 대표만, naver=네이버 1:1 대표만, infographic=소주제 인포그래픽")
     ap.add_argument("--refs", type=int, default=3, help="대표 이미지에 넘길 참고 이미지 수 (기본 3)")
     ap.add_argument("--no-refs", action="store_true", help="참고 이미지 없이 프롬프트만으로 생성")
     ap.add_argument("--no-whiten", action="store_true", help="오른쪽 아래 밝게 처리 생략")
     ap.add_argument("--upload", action="store_true", help="워드프레스 미디어에 업로드 (alt에 포커스 키워드)")
     ap.add_argument("--post-id", type=int, help="--upload 시 이 글의 대표 이미지(featured)로 16:9 대표를 지정")
+    ap.add_argument("--env", help=".env 파일 경로 지정 (기본: 같은 폴더 → ../blog-manager/.env → ~/.env 순으로 탐색)")
     ap.add_argument("--out-dir", help="산출물 상위 폴더 (기본: ./images)")
     ap.add_argument("--dry-run", action="store_true", help="API 호출 없이 계획만 출력")
     sys.exit(run(ap.parse_args()))
