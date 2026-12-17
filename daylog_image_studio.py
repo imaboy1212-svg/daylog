@@ -293,28 +293,58 @@ def _compose_request(prompt: str, ratio: str, has_refs: bool) -> str:
     return head + "\n" + prompt
 
 
+def _extract_image(resp) -> Tuple[Optional[Image.Image], str]:
+    """응답에서 이미지를 꺼낸다. 이미지가 없으면 (None, 원인 설명)."""
+    notes: List[str] = []
+    fb = getattr(resp, "prompt_feedback", None)
+    if fb is not None and getattr(fb, "block_reason", None):
+        notes.append(f"프롬프트 차단: {fb.block_reason} {getattr(fb, 'block_reason_message', '') or ''}".strip())
+    cands = getattr(resp, "candidates", None) or []
+    if not cands:
+        notes.append("candidates 없음")
+    for cand in cands:
+        fr = getattr(cand, "finish_reason", None)
+        if fr is not None and str(fr) not in ("FinishReason.STOP", "STOP"):
+            notes.append(f"종료 사유: {fr} {getattr(cand, 'finish_message', '') or ''}".strip())
+        parts = (cand.content.parts if getattr(cand, "content", None) and cand.content.parts else []) or []
+        for part in parts:
+            inline = getattr(part, "inline_data", None)
+            if inline is not None and getattr(inline, "data", None):
+                return Image.open(io.BytesIO(inline.data)).convert("RGB"), ""
+            text = getattr(part, "text", None)
+            if text:
+                notes.append("모델 답변: " + text.strip().replace("\n", " ")[:200])
+        if not parts:
+            notes.append("응답 내용(parts) 없음")
+    return None, " | ".join(notes) or "원인 불명"
+
+
 def generate_image(prompt: str, ratio: str, refs: List[Image.Image], retries: int = 3) -> Optional[Image.Image]:
-    """Gemini 이미지 모델에 요청한다. 실패하면 None."""
+    """Gemini 이미지 모델에 요청한다. 실패하면 None. 실패 원인은 로그로 남기고, 시도마다 요청 방식을 바꾼다."""
     from google import genai
     from google.genai import types
 
     client = genai.Client(api_key=GEMINI_API_KEY)
     contents: list = [_compose_request(prompt, ratio, bool(refs))] + list(refs)
-    cfg_kwargs = {"response_modalities": ["IMAGE"]}
-    try:
-        cfg = types.GenerateContentConfig(image_config=types.ImageConfig(aspect_ratio=ratio), **cfg_kwargs)
-    except Exception:
-        cfg = types.GenerateContentConfig(**cfg_kwargs)
+    # 시도별 설정: 1) 이미지 전용 + 비율 지정  2) 텍스트+이미지 + 비율 지정  3) 텍스트+이미지, 비율은 문구로만
+    def make_cfg(attempt: int):
+        mods = ["IMAGE"] if attempt == 0 else ["TEXT", "IMAGE"]
+        if attempt <= 1:
+            try:
+                return types.GenerateContentConfig(response_modalities=mods,
+                                                   image_config=types.ImageConfig(aspect_ratio=ratio))
+            except Exception:
+                pass
+        return types.GenerateContentConfig(response_modalities=mods)
 
     for model in IMAGE_MODELS:
         for attempt in range(retries):
             try:
-                resp = client.models.generate_content(model=model, contents=contents, config=cfg)
-                for cand in (resp.candidates or []):
-                    for part in (cand.content.parts if cand.content else []):
-                        if getattr(part, "inline_data", None) and part.inline_data.data:
-                            return Image.open(io.BytesIO(part.inline_data.data)).convert("RGB")
-                log.warning("%s: 이미지 응답 없음 (%d/%d)", model, attempt + 1, retries)
+                resp = client.models.generate_content(model=model, contents=contents, config=make_cfg(attempt))
+                img, why = _extract_image(resp)
+                if img is not None:
+                    return img
+                log.warning("%s: 이미지 응답 없음 (%d/%d) — %s", model, attempt + 1, retries, why)
             except Exception as e:
                 log.warning("%s 호출 실패 (%d/%d): %s", model, attempt + 1, retries, e)
             time.sleep(3 * (attempt + 1))
