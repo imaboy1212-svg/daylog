@@ -96,9 +96,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 OUT_ROOT = os.path.join(BASE_DIR, "images")
 
 # 산출물 규격: (파일명, 비율 문자열, 가로, 세로)
-SIZE_HERO_NAVER = ("hero_naver_1x1.png", "1:1", 1080, 1080)
-SIZE_HERO_WP    = ("hero_wp_16x9.png", "16:9", 1600, 900)
-SIZE_INFO       = ("infographic_{n}_16x9.png", "16:9", 1600, 900)
+SIZE_HERO_NAVER = ("hero_naver_1x1.png", "1:1", 1344, 1344)
+SIZE_HERO_WP    = ("hero_wp_16x9.png", "16:9", 1920, 1080)
+SIZE_INFO       = ("infographic_{n}_1500x900.png", "10:6", 1500, 900)
 
 CORNER_FRAC = 0.15          # 오른쪽 아래 밝게 처리할 영역 비율 (SKILL.md 워터마크 가림 규칙)
 MAX_REF_SIDE = 1024         # 참고 이미지를 모델에 넘길 때의 최대 변 길이
@@ -150,6 +150,9 @@ def load_job(args) -> Dict:
             "naver_1_1": seo.get("imgNaver", ""),
             "wp_16_9": seo.get("imgWp", ""),
             "subtopics": list(seo.get("subtopicImages", [])),
+            "infographics": list(seo.get("infoSpecs", [])),
+            "hero_cards": list(seo.get("heroCards", [])),
+            "hero_footnote": seo.get("heroFootnote", ""),
         }
     else:
         prompts = raw.get("prompts", {})
@@ -161,6 +164,9 @@ def load_job(args) -> Dict:
             "naver_1_1": prompts.get("naver_1_1", ""),
             "wp_16_9": prompts.get("wp_16_9", ""),
             "subtopics": list(prompts.get("subtopics", [])),
+            "infographics": list(raw.get("infographics", [])),
+            "hero_cards": list(raw.get("hero_cards", [])),
+            "hero_footnote": raw.get("hero_footnote", ""),
         }
     if not job["slug"]:
         raise SystemExit("slug가 없습니다. --slug 로 지정하거나 입력 JSON에 slug를 넣으세요.")
@@ -420,68 +426,101 @@ def _wrap_title(draw, title: str, font, max_w: int) -> List[str]:
     return best
 
 
-def draw_title_block(img: Image.Image, info: Dict, bold_path: str, regular_path: str) -> Image.Image:
-    """화면 정중앙(가로·세로)에 대제목(크게)+부제(알약, 절반 크기)를 가운데 정렬로 합성한다."""
-    from PIL import ImageDraw, ImageFont
-
-    w, h = img.size
+def _neon_text(img: Image.Image, xy: Tuple[float, float], text: str, font, fill, glow_rgb, size: int, stroke: int) -> Image.Image:
+    """가이드 순서: ① 검정 헤일로(stroke 100% → 글자 크기 20% 블러 → 알파 80%) ② 글자(같은 색 stroke로 굵게) ③ 색 글로우."""
+    from PIL import ImageDraw, ImageFilter
     base = img.convert("RGBA")
-    layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
+    halo = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    ImageDraw.Draw(halo).text(xy, text, font=font, fill=(0, 0, 0, 255), stroke_width=max(2, int(size * 0.10)), stroke_fill=(0, 0, 0, 255))
+    halo = halo.filter(ImageFilter.GaussianBlur(max(2, int(size * 0.20))))
+    halo.putalpha(halo.getchannel("A").point(lambda v: int(v * 0.8)))
+    base = Image.alpha_composite(base, halo)
+    ImageDraw.Draw(base).text(xy, text, font=font, fill=(*fill, 255), stroke_width=stroke, stroke_fill=(*fill, 255))
+    glow = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    ImageDraw.Draw(glow).text(xy, text, font=font, fill=(*glow_rgb, 255), stroke_width=stroke, stroke_fill=(*glow_rgb, 255))
+    glow = glow.filter(ImageFilter.GaussianBlur(max(6, int(size * 0.22))))
+    glow.putalpha(glow.getchannel("A").point(lambda v: int(v * 0.55)))
+    return Image.alpha_composite(base, glow)
 
-    title_font_size = int(w * (0.072 if w / h > 1.4 else 0.085))   # 가로형은 한 줄에 들어가게 작게
-    max_w = int(w * 0.78)
+
+def draw_title_block(img: Image.Image, info: Dict, bold_path: str, regular_path: str = "") -> Image.Image:
+    """대표 이미지: 사진 위에 어두운 타원 그라데이션(블러 150px·최대 70%)을 깔고, 가운데에 제목(흰색+시안 글로우)·부제(민트)를 넣는다.
+    1:1이고 info['cards']가 있으면 y=890부터 반투명 카드 2장(520×300, 간격 36, 알파 190)을 얹는다."""
+    from PIL import ImageDraw, ImageFont, ImageFilter
+    W, H = img.size
+    k = W / 1344 if W == H else W / 1920            # 가이드 기준 크기 대비 배율
+    square = (W == H)
+    T = TOKENS
+    base = img.convert("RGBA")
+
+    # 글자 자리를 비우는 어두운 타원 (블러 150px, 최대 70%)
+    shade = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    ImageDraw.Draw(shade).ellipse((W * 0.04, H * (0.14 if square else 0.16), W * 0.96, H * (0.72 if square else 0.84)), fill=(6, 10, 24, int(255 * 0.70)))
+    shade = shade.filter(ImageFilter.GaussianBlur(150 * k))
+    base = Image.alpha_composite(base, shade)
+    d = ImageDraw.Draw(base)
+
+    title = info["title"]
+    max_w = int(W * 0.86)
+    tsize = int((120 if square else 112) * k)
     while True:
-        tfont = ImageFont.truetype(bold_path, title_font_size)
-        lines = _wrap_title(d, info["title"], tfont, max_w)
-        widest = max(d.textlength(ln, font=tfont) for ln in lines)
-        if widest <= max_w or title_font_size <= 24:
+        tfont = ImageFont.truetype(bold_path, tsize)
+        lines = _wrap_title(d, title, tfont, max_w)[:2]
+        if max(d.textlength(l, font=tfont) for l in lines) <= max_w or tsize <= 40:
             break
-        title_font_size -= 4
-    sfont = ImageFont.truetype(regular_path or bold_path, max(18, int(title_font_size * 0.5)))
+        tsize -= 4
+    ssize = int(50 * k)
+    sfont = _fit_font(d, info["sub"], bold_path, ssize, max_w, 24)
+    line_h = int(tsize * 1.22)
+    block_h = line_h * len(lines) + int(tsize * 0.25) + int(sfont.size * 1.3)
+    top = int(H * (0.46 if square else 0.5) - block_h / 2)
 
-    line_h = int(title_font_size * 1.25)
-    title_h = line_h * len(lines)
-    pad_x, pad_y = int(sfont.size * 0.9), int(sfont.size * 0.45)
-    sub_w = int(d.textlength(info["sub"], font=sfont)) + pad_x * 2
-    sub_h = int(sfont.size * 1.25) + pad_y * 2
-    gap = int(title_font_size * 0.35)
-    block_h = title_h + gap + sub_h
-    top = (h - block_h) // 2
-
-    # 글자 뒤 반투명 둥근 패널 (가독성)
-    panel_w = int(max(widest, sub_w) + title_font_size * 1.6)
-    panel_h = int(block_h + title_font_size * 0.9)
-    px0, py0 = (w - panel_w) // 2, (h - panel_h) // 2
-    ov = _rgb(info["overlay_color"])
-    d.rounded_rectangle((px0, py0, px0 + panel_w, py0 + panel_h), radius=int(title_font_size * 0.5),
-                        fill=(ov[0], ov[1], ov[2], 150))
-
-    # 대제목: 줄마다 가운데 정렬, 강조 단어만 포인트색
-    tcol, acol = _rgb(info["title_color"]), _rgb(info["accent_color"])
-    shadow = (0, 0, 0, 90)
+    cyan, mint = _rgb(T["cyan"]), _rgb(T["mint"])
+    white = (255, 255, 255)
     y = top
+    accent = info.get("accent_word", "")
     for ln in lines:
         lw = d.textlength(ln, font=tfont)
-        x = (w - lw) / 2
-        accent = info["accent_word"]
+        x = (W - lw) / 2
         idx = ln.find(accent) if accent else -1
         segs = [(ln, False)] if idx < 0 else [(ln[:idx], False), (accent, True), (ln[idx + len(accent):], False)]
         for text, is_acc in segs:
             if not text:
                 continue
-            d.text((x + 2, y + 3), text, font=tfont, fill=shadow)
-            d.text((x, y), text, font=tfont, fill=(*(acol if is_acc else tcol), 255))
+            base = _neon_text(base, (x, y), text, tfont, cyan if is_acc else white, cyan, tsize, stroke=3)
             x += d.textlength(text, font=tfont)
         y += line_h
+    sw = d.textlength(info["sub"], font=sfont)
+    base = _neon_text(base, ((W - sw) / 2, y + int(tsize * 0.25)), info["sub"], sfont, mint, mint, sfont.size, stroke=2)
 
-    # 부제: 크림색 둥근 알약 안에 짙은 글자
-    sx0 = (w - sub_w) // 2
-    sy0 = top + title_h + gap
-    d.rounded_rectangle((sx0, sy0, sx0 + sub_w, sy0 + sub_h), radius=sub_h // 2, fill=(*tcol, 245))
-    d.text((sx0 + pad_x, sy0 + pad_y - int(sfont.size * 0.05)), info["sub"], font=sfont, fill=(*ov, 255))
+    # 1:1 반투명 카드 2장
+    cards = info.get("cards") or []
+    if square and cards:
+        d = ImageDraw.Draw(base)
+        cw, chh, gap = int(520 * k), int(300 * k), int(36 * k)
+        x0 = int((W - (cw * len(cards[:2]) + gap * (len(cards[:2]) - 1))) / 2)
+        cy = int(890 * k)
+        layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
+        ld = ImageDraw.Draw(layer)
+        for i, c in enumerate(cards[:2]):
+            cx = x0 + i * (cw + gap)
+            acc = [cyan, mint, _rgb(T["gold"])][i % 3]
+            ld.rounded_rectangle((cx, cy, cx + cw, cy + chh), radius=int(58 * k), fill=(*_rgb(T["card"]), 190), outline=(*_rgb(T["card_border"]), 150), width=2)
+            ld.rounded_rectangle((cx + 4, cy + int(40 * k), cx + 4 + int(9 * k), cy + chh - int(40 * k)), radius=4, fill=(*acc, 255))
+            nfont = _fit_font(ld, str(c["num"]), bold_path, int(84 * k), cw - int(110 * k), 30)
+            ld.text((cx + int(48 * k), cy + int(36 * k)), str(c["num"]), font=nfont, fill=(*acc, 255), stroke_width=2, stroke_fill=(*acc, 255))
+            lfont = _fit_font(ld, str(c.get("label", "")), bold_path, int(34 * k), cw - int(110 * k), 18)
+            ld.text((cx + int(48 * k), cy + int(36 * k) + int(nfont.size * 1.2)), str(c.get("label", "")), font=lfont, fill=(*_rgb(T["dim"]), 255), stroke_width=1, stroke_fill=(*_rgb(T["dim"]), 255))
+        base = Image.alpha_composite(base, layer)
+        d = ImageDraw.Draw(base)
+    foot = info.get("footnote", "")
+    if square and foot:
+        ffont = _fit_font(d, foot, bold_path, int(28 * k), W - int(120 * k), 16)
+        d.text((int(60 * k), H - int(70 * k)), foot, font=ffont, fill=(*_rgb(T["foot"]), 255))
+    return base.convert("RGB")
 
-    return Image.alpha_composite(base, layer).convert("RGB")
+
+COMPOSITE_MARKER = "[글자 합성 정보"
 
 
 NO_TEXT_NOTE = (
@@ -491,6 +530,197 @@ NO_TEXT_NOTE = (
     "글자 없이 비교적 단순하고 차분한 배경으로 비워 두세요. 사진 속 간판·가격표·상표·포장에도 "
     "읽을 수 있는 글자를 넣지 마세요."
 )
+
+
+# ==========================================
+# 5.7 인포그래픽 코드 렌더링 (infographic_guide.md 규격: 어두운 남색 배경 + 숫자 카드 3장)
+# ==========================================
+TOKENS = {
+    "bg_top": "#0A0E1C", "bg_bottom": "#18223C", "card": "#121A2E", "card_border": "#2E3E5C",
+    "cyan": "#56D8FF", "mint": "#78F5C8", "gold": "#FFD678", "white": "#FFFFFF",
+    "dim": "#B0BED6", "mute": "#8296B2", "foot": "#C8D6EC", "glow1": "#003C5A", "glow2": "#002D3C",
+}
+FOOTER_TEXT = "daylog.bestwellth.org"
+
+
+def find_kopub(weight: str) -> str:
+    """KoPubWorld 돋움 글꼴 파일을 찾는다 (fonts 폴더, 사용자 글꼴 폴더, 시스템 글꼴 폴더). weight: 'Bold' | 'Medium'"""
+    import glob
+    dirs = [os.path.join(_HERE, "fonts"), os.path.join(_HERE, "font"),
+            os.path.expanduser(r"~\AppData\Local\Microsoft\Windows\Fonts"), r"C:\Windows\Fonts",
+            os.path.expanduser("~/Library/Fonts"), "/usr/share/fonts", os.path.expanduser("~/.fonts")]
+    keys = [weight.lower()] + ([ "bd" ] if weight == "Bold" else ["md"])
+    for d in dirs:
+        for path in glob.glob(os.path.join(d, "**", "*"), recursive=True):
+            low = os.path.basename(path).lower()
+            if low.endswith((".ttf", ".otf", ".ttc")) and "kopub" in low and ("dotum" in low or "돋움" in low) \
+                    and any(k in low for k in keys):
+                return path
+    return ""
+
+
+_KOPUB_WARNED = False
+
+
+def load_infographic_fonts(explicit_bold: str = "", explicit_regular: str = "") -> Tuple[str, str, bool]:
+    """(굵은 글꼴, 같은 글꼴, KoPubWorld 사용 여부). 가이드는 KoPubWorld 돋움 Bold 하나만 쓴다. 없으면 임시로 다른 한글 글꼴을 쓰고 경고한다."""
+    bold = explicit_bold or find_kopub("Bold")
+    if bold:
+        return bold, bold, ("kopub" in os.path.basename(bold).lower())
+    global _KOPUB_WARNED
+    if not _KOPUB_WARNED:
+        _KOPUB_WARNED = True
+        log.warning("KoPubWorld 돋움 Bold 글꼴을 찾지 못했습니다. 가이드는 다른 글꼴로 대체하지 않도록 정하고 있으니 "
+                    "daylog\\fonts 폴더에 KoPubWorld 돋움 Bold 파일을 넣어 주세요. 이번에는 임시로 다른 한글 글꼴을 씁니다.")
+    alt = find_font(FONT_CANDIDATES_BOLD)
+    return alt, alt, False
+
+
+def _fit_font(draw, text: str, path: str, size: int, max_w: int, min_size: int = 20):
+    from PIL import ImageFont
+    while size > min_size:
+        f = ImageFont.truetype(path, size)
+        if draw.textlength(text, font=f) <= max_w:
+            return f
+        size -= 2
+    return ImageFont.truetype(path, min_size)
+
+
+def _wrap_lines(draw, text: str, font, max_w: int, max_lines: int) -> List[str]:
+    """공백 기준으로 줄바꿈. max_lines를 넘으면 마지막 줄에 이어 붙인다(이후 폰트 축소로 처리)."""
+    words, lines, cur = text.split(" "), [], ""
+    for wd in words:
+        trial = (cur + " " + wd).strip()
+        if draw.textlength(trial, font=font) <= max_w or not cur:
+            cur = trial
+        else:
+            lines.append(cur)
+            cur = wd
+    if cur:
+        lines.append(cur)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines - 1] + [" ".join(lines[max_lines - 1:])]
+    return lines
+
+
+def _glow_text(img: Image.Image, xy: Tuple[int, int], text: str, font, fill, glow_color, glow_px: int) -> Image.Image:
+    from PIL import ImageDraw, ImageFilter
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(layer).text(xy, text, font=font, fill=(*glow_color, 200))
+    layer = layer.filter(ImageFilter.GaussianBlur(glow_px))
+    base = Image.alpha_composite(img.convert("RGBA"), layer)
+    ImageDraw.Draw(base).text(xy, text, font=font, fill=fill)
+    return base
+
+
+ACCENTS_WHITE = {"blue": "#0B62D6", "teal": "#0D9476", "ochre": "#B0701A"}
+
+
+def _tx(d, xy, text, font, fill, sw=0):
+    """같은 색 stroke로 굵게 (제목·숫자 2~4px, 작은 라벨 1px)."""
+    d.text(xy, text, font=font, fill=fill, stroke_width=sw, stroke_fill=fill)
+
+
+def render_infographic(spec: Dict, bold_path: str, med_path: str = "", size: Tuple[int, int] = (1500, 900)) -> Image.Image:
+    """infographic_guide.md의 카드뉴스 규격(1500×900, 흰 배경). 글꼴은 Bold 하나만 쓴다.
+    spec: {category, no, title, hero:{num,caption}, accent:'blue|teal|ochre', diagram:{type, ...}, condition}
+      diagram.type: ladder(rows:[{label,value}×3]) | pair(pairs:[{label,value}×2]) | badge(pills:[text,text]) | donut(pct, center)"""
+    from PIL import ImageDraw, ImageFont
+    W, H = size
+    M = 104
+    acc = _rgb(ACCENTS_WHITE.get(spec.get("accent", "blue"), "#0B62D6"))
+    ink, gray, light = (17, 20, 28), (91, 100, 114), (242, 244, 247)
+    img = Image.new("RGB", (W, H), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    F = lambda sz: ImageFont.truetype(bold_path, int(sz))
+
+    # 상단: y=66 검정 규칙선 5px, 카테고리 칩(24pt), 번호(56pt 연회색)
+    d.rectangle((M, 66, W - M, 70), fill=(0, 0, 0))
+    cf = F(24)
+    cat = str(spec.get("category", ""))
+    cw = int(d.textlength(cat, font=cf)) + 40
+    d.rounded_rectangle((M, 92, M + cw, 92 + 46), radius=23, fill=acc)
+    _tx(d, (M + 20, 92 + 7), cat, cf, (255, 255, 255), 1)
+    nf = F(56)
+    no = str(spec.get("no", ""))
+    _tx(d, (W - M - d.textlength(no, font=nf), 84), no, nf, (213, 217, 224), 1)
+
+    # 제목 한 줄 52pt
+    title = str(spec.get("title", ""))
+    tf = _fit_font(d, title, bold_path, 52, W - 2 * M, 28)
+    _tx(d, (M, 168), title, tf, ink, 2)
+
+    # 히어로 숫자: 200pt에서 시작해 폭 700px에 맞춰 축소, 액센트색, stroke 4px
+    hero = spec.get("hero", {})
+    hnum = str(hero.get("num", ""))
+    hf = _fit_font(d, hnum, bold_path, 200, 700, 60)
+    hb = d.textbbox((0, 0), hnum, font=hf)
+    hy = 330
+    _tx(d, (M - hb[0], hy - hb[1]), hnum, hf, acc, 4)
+    cap_y = hy + (hb[3] - hb[1]) + 34
+    capf = _fit_font(d, str(hero.get("caption", "")), bold_path, 30, 760, 20)
+    _tx(d, (M, cap_y), str(hero.get("caption", "")), capf, gray, 1)
+
+    # 오른쪽(x=940~) 작은 도해 하나
+    dg = spec.get("diagram", {})
+    x0, x1 = 940, W - M
+    dw = x1 - x0
+    typ = dg.get("type", "")
+    if typ == "ladder":
+        rows = dg.get("rows", [])[:3]
+        rh, rg = 118, 18
+        y = 300
+        for i, r in enumerate(rows):
+            filled = (i == 0)
+            d.rounded_rectangle((x0, y, x1, y + rh), radius=26, fill=acc if filled else light)
+            lf = _fit_font(d, str(r.get("label", "")), bold_path, 24, dw - 60, 16)
+            vf = _fit_font(d, str(r.get("value", "")), bold_path, 46, dw - 60, 24)
+            _tx(d, (x0 + 30, y + 14), str(r.get("label", "")), lf, (255, 255, 255) if filled else gray, 1)
+            _tx(d, (x0 + 30, y + 14 + int(lf.size * 1.25)), str(r.get("value", "")), vf, (255, 255, 255) if filled else ink, 2)
+            y += rh + rg
+    elif typ == "pair":
+        pairs = dg.get("pairs", [])[:2]
+        ph, pg = 170, 26
+        y = 300
+        for i, r in enumerate(pairs):
+            d.rounded_rectangle((x0, y, x1, y + ph), radius=28, fill=light)
+            d.rounded_rectangle((x0, y + 22, x0 + 9, y + ph - 22), radius=4, fill=acc)
+            lf = _fit_font(d, str(r.get("label", "")), bold_path, 26, dw - 80, 16)
+            vf = _fit_font(d, str(r.get("value", "")), bold_path, 56, dw - 80, 26)
+            _tx(d, (x0 + 40, y + 22), str(r.get("label", "")), lf, gray, 1)
+            _tx(d, (x0 + 40, y + 22 + int(lf.size * 1.3)), str(r.get("value", "")), vf, ink, 2)
+            y += ph + pg
+    elif typ == "badge":
+        pills = dg.get("pills", [])[:2]
+        y = 330
+        for i, t in enumerate(pills):
+            pf = _fit_font(d, str(t), bold_path, 36, dw - 60, 20)
+            if i == 0:
+                d.rounded_rectangle((x0, y, x1, y + 96), radius=48, fill=acc)
+                _tx(d, (x0 + 40, y + 24), str(t), pf, (255, 255, 255), 2)
+            else:
+                d.rounded_rectangle((x0, y, x1, y + 96), radius=48, fill=(255, 255, 255), outline=acc, width=4)
+                _tx(d, (x0 + 40, y + 24), str(t), pf, acc, 2)
+            y += 96 + 28
+    elif typ == "donut":
+        cx, cy, r, th = x0 + dw // 2, 470, 138, 48
+        box = (cx - r - th // 2, cy - r - th // 2, cx + r + th // 2, cy + r + th // 2)
+        d.arc(box, 0, 360, fill=light, width=th)
+        pct = float(dg.get("pct", 0))
+        d.arc(box, -90, -90 + 360 * pct / 100.0, fill=acc, width=th)
+        cf2 = _fit_font(d, str(dg.get("center", "")), bold_path, 74, 2 * (r - th) + 10, 30)
+        bb = d.textbbox((0, 0), str(dg.get("center", "")), font=cf2)
+        _tx(d, (cx - (bb[0] + bb[2]) / 2, cy - (bb[1] + bb[3]) / 2), str(dg.get("center", "")), cf2, ink, 3)
+
+    # 하단 H−62: 조건 한 줄 21pt, 오른쪽 브랜드 20pt
+    cond = str(spec.get("condition", ""))
+    bf = F(20)
+    brand_w = d.textlength(FOOTER_TEXT, font=bf)
+    if cond:
+        cf3 = _fit_font(d, cond, bold_path, 21, W - 2 * M - brand_w - 40, 14)
+        _tx(d, (M, H - 62), cond, cf3, gray, 1)
+    _tx(d, (W - M - brand_w, H - 62), FOOTER_TEXT, bf, (150, 158, 170), 1)
+    return img
 
 
 # ==========================================
@@ -593,9 +823,15 @@ def build_plan(job: Dict, only: str) -> List[Dict]:
         if job["wp_16_9"]:
             plan.append({"kind": "hero", "spec": SIZE_HERO_WP, "prompt": job["wp_16_9"], "label": "대표(워드프레스 16:9)"})
     if only in ("infographic", "all"):
-        for i, p in enumerate(job["subtopics"], 1):
-            fname, ratio, w, h = SIZE_INFO
-            plan.append({"kind": "info", "spec": (fname.format(n=i), ratio, w, h), "prompt": p, "label": f"인포그래픽 {i}"})
+        specs = job.get("infographics") or []
+        if specs:                                    # 가이드 방식: 코드로 직접 렌더링 (AI 호출 없음)
+            for i, sp in enumerate(specs, 1):
+                fname, ratio, w, h = SIZE_INFO
+                plan.append({"kind": "render", "spec": (fname.format(n=i), ratio, w, h), "info": sp, "prompt": "", "label": f"인포그래픽 {i}"})
+        else:                                        # 예전 방식: 프롬프트를 AI에 요청
+            for i, p in enumerate(job["subtopics"], 1):
+                fname, ratio, w, h = SIZE_INFO
+                plan.append({"kind": "info", "spec": (fname.format(n=i), ratio, w, h), "prompt": p, "label": f"인포그래픽 {i}"})
     return plan
 
 
@@ -617,7 +853,7 @@ def run(args) -> int:
             name, ratio, w, h = item["spec"]
             log.info("[dry-run] %s | %s %dx%d → %s | 프롬프트 %d자 | 참고이미지 %s",
                      item["label"], ratio, w, h, name, len(item["prompt"]),
-                     "사용" if item["kind"] == "hero" and not args.no_refs else "없음")
+                     "사용" if item["kind"] == "hero" and not args.no_refs else ("코드 렌더링" if item["kind"] == "render" else "없음"))
         queries = job["ref_queries"] or job["keywords"]
         log.info("[dry-run] 참고 이미지 검색어: %s", [q for q in queries if q])
         return 0
@@ -632,14 +868,31 @@ def run(args) -> int:
         queries = job["ref_queries"] or translate_queries(job["keywords"])
         refs = [img for _, img in collect_reference_images(queries, refs_dir, want=args.refs)]
 
-    bold_font = find_font(FONT_CANDIDATES_BOLD, args.font or "")
-    regular_font = find_font(FONT_CANDIDATES_REGULAR, args.font_regular or "") or bold_font
+    bold_font, regular_font, _kopub = load_infographic_fonts(args.font or "", args.font_regular or "")
     log.info("글꼴: %s", bold_font or "없음")
     manifest: Dict = {"slug": job["slug"], "focus_kw": job["focus_kw"], "images": []}
     failed = 0
     for item in plan:
         name, ratio, w, h = item["spec"]
         log.info("생성 중: %s (%s)", item["label"], name)
+        if item["kind"] == "render":
+            ib, im_, kopub = load_infographic_fonts(args.font or "", args.font_regular or "")
+            if not ib:
+                failed += 1
+                log.error("한글 글꼴이 없어 인포그래픽을 그릴 수 없습니다: %s", item["label"])
+                continue
+            final = render_infographic(item["info"], ib, im_, (w, h))
+            log.info("인포그래픽 렌더링: '%s' (글꼴 %s)", item["info"].get("title", ""), "KoPubWorld" if kopub else "대체 글꼴")
+            path = os.path.join(out_dir, name)
+            final.save(path, "PNG", optimize=True)
+            entry = {"label": item["label"], "file": name, "size": [w, h], "rendered": True}
+            if args.upload:
+                alt = item["info"].get("alt") or ((job["focus_kw"] + " ") if job["focus_kw"] else "") + item["label"]
+                up = wp_upload_image(path, alt=alt.strip())
+                if up:
+                    entry.update({"media_id": up["id"], "url": up["url"]})
+            manifest["images"].append(entry)
+            continue
         text_info = None
         gen_prompt = item["prompt"]
         if item["kind"] == "hero" and not args.ai_text:
@@ -648,7 +901,10 @@ def run(args) -> int:
                 log.error("한글 글꼴을 찾지 못해 글자 합성을 건너뜁니다. --font 로 .ttf 경로를 지정하세요. (AI가 그린 글자는 깨질 수 있음)")
                 text_info = None
             if text_info:
-                gen_prompt = item["prompt"] + NO_TEXT_NOTE
+                gen_prompt = item["prompt"].split(COMPOSITE_MARKER)[0].strip() + NO_TEXT_NOTE
+                if "naver" in item["spec"][0] and job.get("hero_cards"):
+                    text_info["cards"] = job["hero_cards"]
+                    text_info["footnote"] = job.get("hero_footnote", "")
         raw = generate_image(gen_prompt, ratio, refs if item["kind"] == "hero" else [])
         if raw is None:
             failed += 1
